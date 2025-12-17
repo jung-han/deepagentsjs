@@ -1,9 +1,68 @@
 /**
- * Protocol definition for pluggable memory backends.
+ * Backend Protocol - 플러그형 파일 저장소 시스템
  *
- * This module defines the BackendProtocol that all backend implementations
- * must follow. Backends can store files in different locations (state, filesystem,
- * database, etc.) and provide a uniform interface for file operations.
+ * Deep Agent의 파일시스템 미들웨어가 사용하는 통합 인터페이스입니다.
+ * 이 프로토콜을 구현하면 파일을 다양한 위치에 저장할 수 있습니다.
+ *
+ * ## Backend 종류:
+ *
+ * ### 1. StateBackend (기본값)
+ * - 파일을 LangGraph 에이전트 상태에 저장 (임시)
+ * - 세션 내에서만 유지, 대화 종료 시 소멸
+ * - 가장 빠르고 간단하지만 영구 저장 불가
+ *
+ * ### 2. StoreBackend
+ * - 파일을 LangGraph Store에 저장 (영구)
+ * - 대화 간 지속, 장기 메모리로 활용 가능
+ * - Namespace를 통한 파일 분리 (user별, 작업별 등)
+ *
+ * ### 3. FilesystemBackend
+ * - 실제 파일시스템에 저장
+ * - 영구 저장, 외부 도구와의 통합 가능
+ * - rootDir 설정으로 작업 공간 지정
+ *
+ * ### 4. CompositeBackend
+ * - 여러 백엔드를 결합하여 사용
+ * - 예: 임시 파일은 State, 영구 파일은 Store
+ *
+ * ## 핵심 설계 원칙:
+ *
+ * ### Immutable 상태 관리
+ * - LangGraph는 상태를 직접 변경하지 않고 Command로 업데이트
+ * - write/edit 메서드는 WriteResult/EditResult를 반환
+ * - filesUpdate 필드를 통해 상태 변경 사항 전달
+ *
+ * ### 파일 데이터 구조
+ * ```typescript
+ * interface FileData {
+ *   content: string[];      // 파일 내용 (라인 배열)
+ *   created_at: string;     // ISO 8601 생성 시각
+ *   modified_at: string;    // ISO 8601 수정 시각
+ * }
+ * ```
+ *
+ * ### StateBackend vs External Backend 구분
+ * - **StateBackend**: filesUpdate에 파일 데이터 포함 → LangGraph 상태 업데이트
+ * - **External Backend**: filesUpdate = null → 이미 외부에 저장됨
+ *
+ * ## 사용 예시:
+ * ```typescript
+ * // StateBackend (기본)
+ * const agent = createDeepAgent({
+ *   // backend 생략 시 StateBackend 자동 사용
+ * });
+ *
+ * // StoreBackend (영구 저장)
+ * const agent = createDeepAgent({
+ *   backend: (config) => new StoreBackend(config),
+ *   store: new InMemoryStore(),
+ * });
+ *
+ * // FilesystemBackend (실제 파일)
+ * const agent = createDeepAgent({
+ *   backend: (config) => new FilesystemBackend({ rootDir: "./workspace" }),
+ * });
+ * ```
  */
 
 import type { BaseStore } from "@langchain/langgraph-checkpoint";

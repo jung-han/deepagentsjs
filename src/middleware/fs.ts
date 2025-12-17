@@ -1,9 +1,48 @@
 /**
- * Middleware for providing filesystem tools to an agent.
+ * 파일시스템 미들웨어 - 가상 파일시스템 도구 제공
  *
- * Provides ls, read_file, write_file, edit_file, glob, and grep tools with support for:
- * - Pluggable backends (StateBackend, StoreBackend, FilesystemBackend, CompositeBackend)
- * - Tool result eviction for large outputs
+ * Deep Agent의 핵심 컴포넌트로, 6개의 파일 조작 도구를 제공합니다.
+ * 이를 통해 에이전트는 대량의 컨텍스트를 파일로 관리하여 컨텍스트 윈도우를 절약할 수 있습니다.
+ *
+ * ## 제공 도구:
+ * 1. **ls**: 디렉토리 내 파일 목록 조회
+ * 2. **read_file**: 파일 내용 읽기 (라인 오프셋/제한 지원)
+ * 3. **write_file**: 새 파일 작성 (중복 체크 포함)
+ * 4. **edit_file**: 기존 파일 편집 (문자열 치환)
+ * 5. **glob**: 패턴 매칭으로 파일 검색 (예: "**\/*.ts")
+ * 6. **grep**: 파일 내용에서 정규식 검색
+ *
+ * ## 핵심 기능:
+ *
+ * ### 1. 플러그형 Backend 시스템
+ * 파일 저장 위치를 선택할 수 있습니다:
+ * - **StateBackend** (기본값): LangGraph 상태에 저장 (세션 내 임시)
+ * - **StoreBackend**: LangGraph Store에 저장 (대화 간 영구)
+ * - **FilesystemBackend**: 실제 파일시스템에 저장
+ * - **CompositeBackend**: 여러 백엔드 결합 사용
+ *
+ * ### 2. 대용량 결과 자동 Eviction
+ * - 도구 결과가 20,000 토큰(~80KB)을 초과하면 자동으로 파일로 저장
+ * - 컨텍스트에는 "파일 경로 참조"만 남겨 토큰 절약
+ * - 예: 웹 검색 결과 → /large_tool_results/tool_call_123 파일로 저장
+ *
+ * ### 3. LangGraph Command 기반 상태 업데이트
+ * - LangGraph는 상태를 직접 변경하지 않고 Command 객체를 통해 업데이트
+ * - write_file, edit_file은 Command를 반환하여 상태 업데이트
+ * - 이를 통해 immutable한 상태 관리 보장
+ *
+ * ## 사용 예시:
+ * ```typescript
+ * // 웹 검색 결과를 파일에 저장
+ * await agent.invoke({
+ *   messages: [{ role: "user", content: "AI 뉴스를 검색하고 /research/ai_news.txt에 저장해줘" }]
+ * });
+ *
+ * // 나중에 필요할 때 읽기
+ * await agent.invoke({
+ *   messages: [{ role: "user", content: "/research/ai_news.txt 파일에서 주요 내용 요약해줘" }]
+ * });
+ * ```
  */
 
 import { createMiddleware, tool, ToolMessage } from "langchain";
@@ -458,10 +497,29 @@ export function createFilesystemMiddleware(
     }),
   ];
 
+  // ===========================================================================
+  // LangChain Middleware 생성
+  // ===========================================================================
   return createMiddleware({
     name: "FilesystemMiddleware",
+    // ---------------------------------------------------------------------------
+    // 상태 스키마: 파일 데이터를 저장할 상태 필드 정의
+    // ---------------------------------------------------------------------------
+    // - files: Record<string, FileData> 타입의 상태 필드
+    // - withLangGraph의 reducer를 사용하여 파일 추가/수정/삭제 처리
+    // - fileDataReducer: 파일 업데이트 병합 및 null 값은 삭제로 처리
     stateSchema: FilesystemStateSchema as any,
+
+    // ---------------------------------------------------------------------------
+    // 6개 파일시스템 도구 등록
+    // ---------------------------------------------------------------------------
     tools,
+
+    // ---------------------------------------------------------------------------
+    // wrapModelCall: 모델 호출 시 시스템 프롬프트에 파일시스템 안내 추가
+    // ---------------------------------------------------------------------------
+    // - 에이전트가 파일 도구 사용법을 알 수 있도록 프롬프트에 설명 추가
+    // - 기존 시스템 프롬프트 + 파일시스템 안내 결합
     wrapModelCall: systemPrompt
       ? async (request, handler: any) => {
           const currentSystemPrompt = request.systemPrompt || "";
@@ -471,26 +529,43 @@ export function createFilesystemMiddleware(
           return handler({ ...request, systemPrompt: newSystemPrompt });
         }
       : undefined,
+
+    // ---------------------------------------------------------------------------
+    // wrapToolCall: 도구 호출 후 대용량 결과 자동 Eviction
+    // ---------------------------------------------------------------------------
+    // - 도구 실행 결과가 toolTokenLimitBeforeEvict(기본 20K 토큰) 초과 시
+    // - 결과를 파일로 저장하고 참조 메시지로 대체
+    // - 이를 통해 컨텍스트 윈도우 오버플로우 방지
     wrapToolCall: toolTokenLimitBeforeEvict
       ? ((async (request: any, handler: any) => {
+          // 도구 실행 (원본 handler 호출)
           const result = await handler(request);
 
+          // -----------------------------------------------------------------------
+          // processToolMessage: 개별 ToolMessage의 크기 체크 및 Eviction 처리
+          // -----------------------------------------------------------------------
+          // - 도구 결과 메시지가 토큰 제한을 초과하면 파일로 저장
+          // - 원본 메시지는 파일 참조로 대체
           async function processToolMessage(msg: ToolMessage) {
+            // 토큰 제한 체크: 문자열 길이 / 4 ≈ 토큰 수
             if (
               typeof msg.content === "string" &&
               msg.content.length > toolTokenLimitBeforeEvict! * 4
             ) {
-              // Build StateAndStore from request
+              // Backend 인스턴스 가져오기 (StateAndStore 구성)
               const stateAndStore: StateAndStore = {
                 state: request.state || {},
                 store: request.config?.store,
               };
               const resolvedBackend = getBackend(backend, stateAndStore);
+
+              // 도구 호출 ID를 파일명으로 사용 (경로 안전 처리)
               const sanitizedId = sanitizeToolCallId(
                 request.toolCall?.id || msg.tool_call_id,
               );
               const evictPath = `/large_tool_results/${sanitizedId}`;
 
+              // 대용량 결과를 파일로 저장
               const writeResult = await resolvedBackend.write(
                 evictPath,
                 msg.content,
@@ -500,6 +575,7 @@ export function createFilesystemMiddleware(
                 return { message: msg, filesUpdate: null };
               }
 
+              // 원본 메시지를 간단한 참조 메시지로 대체
               const truncatedMessage = new ToolMessage({
                 content: `Tool result too large (${Math.round(msg.content.length / 4)} tokens). Content saved to ${evictPath}`,
                 tool_call_id: msg.tool_call_id,
@@ -507,32 +583,43 @@ export function createFilesystemMiddleware(
               });
 
               return {
-                message: truncatedMessage,
-                filesUpdate: writeResult.filesUpdate,
+                message: truncatedMessage, // 축약된 메시지 반환
+                filesUpdate: writeResult.filesUpdate, // 파일 업데이트 정보
               };
             }
+            // 토큰 제한 이내인 경우 원본 메시지 그대로 반환
             return { message: msg, filesUpdate: null };
           }
 
+          // -----------------------------------------------------------------------
+          // 결과 타입에 따른 처리
+          // -----------------------------------------------------------------------
+
+          // Case 1: 단일 ToolMessage인 경우
           if (result instanceof ToolMessage) {
             const processed = await processToolMessage(result);
 
+            // Eviction이 발생했으면 Command로 상태 업데이트
+            // LangGraph는 Command를 통해 immutable하게 상태를 업데이트
             if (processed.filesUpdate) {
               return new Command({
                 update: {
-                  files: processed.filesUpdate,
-                  messages: [processed.message],
+                  files: processed.filesUpdate, // 파일 상태 업데이트
+                  messages: [processed.message], // 축약된 메시지 추가
                 },
               });
             }
 
+            // Eviction이 없으면 원본 메시지 그대로 반환
             return processed.message;
           }
 
+          // Case 2: Command 객체인 경우 (write_file, edit_file 등이 반환)
+          // Command 내부의 메시지들도 Eviction 체크 필요
           if (isCommand(result)) {
             const update = result.update as any;
             if (!update?.messages) {
-              return result;
+              return result; // 메시지가 없으면 그대로 반환
             }
 
             let hasLargeResults = false;
@@ -541,6 +628,7 @@ export function createFilesystemMiddleware(
             };
             const processedMessages: ToolMessage[] = [];
 
+            // Command 내 모든 메시지 처리
             for (const msg of update.messages) {
               if (msg instanceof ToolMessage) {
                 const processed = await processToolMessage(msg);
@@ -548,6 +636,7 @@ export function createFilesystemMiddleware(
 
                 if (processed.filesUpdate) {
                   hasLargeResults = true;
+                  // 여러 파일 업데이트를 누적
                   Object.assign(accumulatedFiles, processed.filesUpdate);
                 }
               } else {
@@ -555,17 +644,19 @@ export function createFilesystemMiddleware(
               }
             }
 
+            // Eviction이 발생했으면 새 Command로 파일 업데이트 포함
             if (hasLargeResults) {
               return new Command({
                 update: {
                   ...update,
                   messages: processedMessages,
-                  files: accumulatedFiles,
+                  files: accumulatedFiles, // 모든 파일 업데이트 통합
                 },
               });
             }
           }
 
+          // 그 외의 경우 원본 결과 그대로 반환
           return result;
         }) as any)
       : undefined,

@@ -321,7 +321,57 @@ function getSubagents(options: {
 }
 
 /**
- * Create the task tool for invoking subagents
+ * task 도구 생성 - 서브에이전트 위임의 핵심 구현
+ *
+ * Deep Agent의 3번째 핵심 기둥인 "서브에이전트 위임" 기능을 구현합니다.
+ *
+ * ## 작동 방식:
+ * 1. **서브에이전트 준비**:
+ *    - general-purpose 에이전트 자동 생성 (메인 에이전트와 동일한 도구/미들웨어)
+ *    - 사용자 정의 서브에이전트 (research-agent, code-reviewer 등)
+ *
+ * 2. **task 도구 호출**:
+ *    ```typescript
+ *    {
+ *      name: "task",
+ *      args: {
+ *        subagent_type: "general-purpose",  // 또는 커스텀 서브에이전트 이름
+ *        description: "LeBron James에 대해 조사하고 경력 요약 반환"
+ *      }
+ *    }
+ *    ```
+ *
+ * 3. **독립 실행**:
+ *    - 서브에이전트는 독립된 메시지 히스토리로 실행
+ *    - 현재 상태(files 등)는 공유하되, messages는 격리
+ *    - 서브에이전트는 task description만 보고 자율적으로 작업
+ *
+ * 4. **결과 통합**:
+ *    - 서브에이전트의 마지막 메시지만 메인 에이전트에 반환
+ *    - 중간 추론 과정은 숨겨져 메인 에이전트의 컨텍스트 절약
+ *
+ * ## 병렬 실행 예시:
+ * ```typescript
+ * // 3명의 선수를 동시에 조사
+ * await agent.invoke({
+ *   messages: [
+ *     {
+ *       role: "assistant",
+ *       tool_calls: [
+ *         { name: "task", args: { subagent_type: "general-purpose", description: "LeBron James 조사" } },
+ *         { name: "task", args: { subagent_type: "general-purpose", description: "Michael Jordan 조사" } },
+ *         { name: "task", args: { subagent_type: "general-purpose", description: "Kobe Bryant 조사" } }
+ *       ]
+ *     }
+ *   ]
+ * });
+ * // → 3개 서브에이전트가 병렬로 실행되고 각각의 요약 결과만 반환
+ * ```
+ *
+ * ## 컨텍스트 격리의 이점:
+ * - 각 서브에이전트는 자신의 작업에만 집중 (다른 작업 내용 몰라도 됨)
+ * - 메인 에이전트는 요약된 결과만 받아 컨텍스트 윈도우 절약
+ * - 복잡한 작업을 독립적인 단위로 분할하여 효율성 향상
  */
 function createTaskTool(options: {
   defaultModel: LanguageModelLike | string;
@@ -356,6 +406,9 @@ function createTaskTool(options: {
     ? taskDescription
     : getTaskToolDescription(subagentDescriptions);
 
+  // ===========================================================================
+  // task 도구 구현 - LangChain tool() 함수 사용
+  // ===========================================================================
   return tool(
     async (
       input: { description: string; subagent_type: string },
@@ -363,7 +416,9 @@ function createTaskTool(options: {
     ): Promise<Command | string> => {
       const { description, subagent_type } = input;
 
-      // Validate subagent type
+      // -----------------------------------------------------------------------
+      // 1. 서브에이전트 타입 검증
+      // -----------------------------------------------------------------------
       if (!(subagent_type in subagentGraphs)) {
         const allowedTypes = Object.keys(subagentGraphs)
           .map((k) => `\`${k}\``)
@@ -375,18 +430,39 @@ function createTaskTool(options: {
 
       const subagent = subagentGraphs[subagent_type];
 
-      // Get current state and filter it for subagent
+      // -----------------------------------------------------------------------
+      // 2. 현재 상태 가져오기 및 서브에이전트용 필터링
+      // -----------------------------------------------------------------------
+      // getCurrentTaskInput(): LangGraph의 현재 실행 상태 가져오기
       const currentState = getCurrentTaskInput<Record<string, unknown>>();
+
+      // filterStateForSubagent(): 메인 에이전트 상태에서 서브에이전트로 전달할 필드 선택
+      // - files: 공유 (서브에이전트도 파일 접근 가능)
+      // - todos: 제외 (각 에이전트는 독립적인 TODO 관리)
+      // - messages: 제외 (컨텍스트 격리의 핵심!)
       const subagentState = filterStateForSubagent(currentState);
+
+      // 서브에이전트의 메시지 히스토리는 task description 하나로만 시작
+      // → 메인 에이전트의 대화 내용은 보지 못함 (완전한 컨텍스트 격리)
       subagentState.messages = [new HumanMessage({ content: description })];
 
-      // Invoke the subagent
+      // -----------------------------------------------------------------------
+      // 3. 서브에이전트 실행
+      // -----------------------------------------------------------------------
+      // - 서브에이전트는 description을 받아 독립적으로 작업 수행
+      // - 모든 도구 사용, 추론 과정이 서브에이전트 내부에서만 진행
+      // - 메인 에이전트는 이 과정을 전혀 알지 못함
       const result = (await subagent.invoke(subagentState, config)) as Record<
         string,
         unknown
       >;
 
-      // Return command with filtered state update
+      // -----------------------------------------------------------------------
+      // 4. 결과를 Command로 변환하여 반환
+      // -----------------------------------------------------------------------
+      // - 서브에이전트의 최종 결과(마지막 메시지)만 추출
+      // - 중간 도구 호출, 추론 과정은 모두 버려짐
+      // - ToolMessage 형태로 메인 에이전트에 전달
       if (!config.toolCall?.id) {
         throw new Error("Tool call ID is required for subagent invocation");
       }
